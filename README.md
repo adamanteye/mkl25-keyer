@@ -49,103 +49,32 @@ CW-kyer 是用 blazar MKL25Z128XXX4 开发板 实现的一个半自动电键. �
 
 ![](assets/btree.png)
 
-当用户按下发送键后, `op_mode` 被设为 `TX_MODE=1`, 进入发送模式, 发完电码后自动归位 `DOCODE_MODE=0`, 进入解码模式.
+数组中每个节点的左右孩子下标分别为 `2*i+1` 和 `2*i+2`。只支持 A–Z 和 0–9，其他节点用 0 占位。例如 `..--` 没有对应字符，但再输入一个划就能得到 `2`。超过五个点划时，整组输入作废，等超时后开始下一个字符。
 
-值得注意的是, 在发送模式下, 屏幕会滚动显示当前发送的字符的脉冲形状, 从右往左.
+### 按键和计时
 
-在正常的解码模式中, 处理状态更新由 IO 中断和时钟中断控制. 例如用户输入点或者划, 那么有如下事件需要处理:
+- `PORTA_IRQHandler` 清除按键的中断标志。在解码模式下，它还会记录按键，供主循环处理。
+- `SysTick_Handler` 每毫秒更新一次计时，效果到期时关闭扬声器、LED 和继电器。OLED 绘制和 ADC 读取由主循环完成。
+- 从最后一次点划按下开始，经过七个点的时长后，主循环把有效字符写入 `codes`。最多保存 256 个字符，写满后可以退格或发送。
 
-- 更新当前解码结果
-- 点亮 LED
-- 扬声器工作
-- OLED 屏幕更新重绘
-- 等待规定时间
-- 熄灭 LED
-- 扬声器停止工作
-- 如果超时, 提交当前解码结果
+### 发送和波形
 
-以上所有状态, 或者说效果都在 IO 中断函数处注册:
+按下发送键后，程序按顺序发送已提交的字符。一个点占一个时间单位，一条划连续占三个单位。同一字符内的点划间隔为一个单位，字符间隔为三个单位。调速时，正在发送的点、划或间隔会按原时长完成。发送结束后自动回到解码模式。
 
-```c
-void PORTA_IRQHandler()
-{
-    /* DOT */
-    if ((GPIOA_PDIR & 0x0002) == 0 && op_mode == DECODE_MODE) /* PTA1 Pressed */
-    {
-        if (effect_duration == 0)
-        {
-            register_cursor_change();
-            update_cursor_result(DOT);
-            dot_effect();
-            oled_w_ch(cursor_x, cursor_y * 8, '.');
-            post_cursor_draw();
-        }
-        PORTA_PCR1 |= 0x01000000;
-    }
-    // ...
-}
-```
-而有些状态和效果经过规定时间后需要取消或重置, 这可以在时钟中断函数内处理:
+波形从右向左滚动。`tx_buffer_queue` 用 17 个位置保存 16 列字符和一列尚未完全进入屏幕的波形。每经过一个点的时长，队列前进一格。两次前进之间，`wave_render` 根据当前时间单位的剩余时长计算像素偏移。OLED 字库里的 `:` 和 `;` 分别绘制低电平和高电平。
 
-```c
-void SysTick_Handler()
-{
-    unsigned int i;
-    cursor_blink_timer++;
-    if (effect_duration == 1)
-        stop_effect();
-    if (effect_duration > 0)
-        effect_duration--;
-    if (backspace_deshake > 0)
-        backspace_deshake--;
-    if (prev_input_timer > 0 && cursor_result != 0)
-        prev_input_timer++;
-    if (prev_input_timer >= TIMEOUT_D) /* timeout occurs, submit cur_decode_result and reset it */
-    {
-        char ch = MORSE[cursor_result];
-        pre_code_draw();
-        if (cursor_shift <= 5 && ch != INVALID)
-        {
-            if (decode_buffer_index < 255)
-                codes[++decode_buffer_index] = ch;
-            else if (decode_buffer_index == 255) /* maxium size excelled */
-                decode_buffer_index = -1;
-            oled_w_ch(code_x, code_y * 8, ch);
-            post_code_draw();
-        }
-        cursor_result = 0;
-        prev_input_timer = 0;
-    }
-    // ...
-}
+## 在电脑上运行测试
+
+在仓库根目录执行以下命令，需要支持 GNU C99 的编译器。
+
+```sh
+cc -std=gnu99 -O2 -Wall -Wextra -Werror -Itests tests/test_keyer.c -o /tmp/mkl25-keyer-test
+/tmp/mkl25-keyer-test
 ```
 
-如此, 事件的逻辑和渲染就被分开了, 某个效果什么时候被取消, 由 `effect_duration` 在轮询中处理, 这样低耦合的编写方式降低了难度.
+测试用模拟寄存器运行固件和 OLED 驱动，检查 36 个字符的解码结果和每毫秒的发送电平。测试还覆盖超长输入、退格、缓冲区写满、计时回绕和发送中调速。
 
-此外, 由于发送模式用时较长, 发送模式的代码被放在了 main 函数当中, 这是因为发送过程无法在一次中断内完成, 而不同时钟中断间保持状态又比较繁琐, 所以放在主循环中进行.
-
-滚动显示波形的功能的实现关键是使用队列 `tx_buffer_queue` 存储所有正在绘制的波形数据, 当新波形需要加入时, 就将波形放入队列, 利用先进先出的特性实现波形从右侧飞到左侧. 为了达到粒度为 1 个像素的平滑滚动, 我使用了一个追踪 `effect_duration` 的变量 `tx_scroll_offset`, 通过以下代码计算偏移和绘制波形:
-
-```c
-void wave_render() /* draw scrolling wave sequence at 5th row */
-{
-    unsigned int i;
-    char wave;
-    tx_scroll_offset = 8 * (DOT_D - effect_duration) / DOT_D;
-    for (i = 0; i < TX_SCROLL_BUFFER_SIZE; i++)
-    {
-        wave = get_tx_buffer_queue(i);
-        if (wave == SPACE)
-            wave = ':'; /* shape of _ */
-        else
-            wave = ';'; /* shape of - */
-        if (i * 8 - tx_scroll_offset >= 0 && i * 8 - tx_scroll_offset <= 15 * 8)
-            oled_w_ch(5, i * 8 - tx_scroll_offset, wave); /* only render those can be displayed within the screen */
-    }
-}
-```
-
-其中 `':'` 和 `';'` 被我重新覆写了点阵表示, 以用来显示 `_` 和 `-` 这样的波形.
+上板时请使用 CodeWarrior 工程自带的 `derivative.h`，只把 `src` 下的文件放入工程。
 
 ## 参考资料
 
